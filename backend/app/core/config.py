@@ -37,7 +37,42 @@ class Settings(BaseSettings):
 
     OLLAMA_URL: str = "http://localhost:11434"
     OLLAMA_MODEL: str = "llama3.2"
-    OLLAMA_TIMEOUT: float = 120.0
+    OLLAMA_CONNECT_TIMEOUT: float = Field(
+        default=5.0,
+        ge=0.5,
+        le=60.0,
+        description="HTTP connect timeout in seconds for local Ollama",
+    )
+    OLLAMA_TIMEOUT: float = Field(
+        default=120.0,
+        ge=1.0,
+        le=600.0,
+        description="HTTP read timeout in seconds for Ollama inference",
+    )
+    CHAT_HISTORY_LIMIT: int = Field(
+        default=20,
+        ge=0,
+        le=200,
+        description="Maximum number of recent prior messages passed to AI provider",
+    )
+    CHAT_HISTORY_MAX_CHARS: int = Field(
+        default=12000,
+        ge=0,
+        le=200000,
+        description="Approximate character-budget safeguard for prior history context (not an exact token count)",
+    )
+    CHAT_IDEMPOTENCY_TTL_SECONDS: int = Field(
+        default=600,
+        ge=1,
+        le=86400,
+        description="Process-local in-memory idempotency cache entry TTL in seconds",
+    )
+    CHAT_IDEMPOTENCY_MAX_ENTRIES: int = Field(
+        default=1000,
+        ge=1,
+        le=100000,
+        description="Maximum entries retained in process-local in-memory idempotency LRU cache",
+    )
 
     RATE_LIMIT_AUTH: str = "10/minute"
     RATE_LIMIT_CHAT: str = "30/minute"
