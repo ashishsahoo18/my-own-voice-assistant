@@ -10,8 +10,11 @@ from backend.app.schemas.auth import (
 from backend.app.schemas.chat import (
     ChatRequest,
     ChatResponse,
+    ConversationCreateRequest,
+    ConversationDeleteResponse,
     ConversationDetailResponse,
     ConversationResponse,
+    ConversationUpdateRequest,
     MessageResponse,
 )
 from backend.app.schemas.common import ErrorResponse, HealthResponse, WelcomeResponse
@@ -28,6 +31,9 @@ __all__ = [
     "UpdatePreferencesRequest",
     "ChatRequest",
     "ChatResponse",
+    "ConversationCreateRequest",
+    "ConversationUpdateRequest",
+    "ConversationDeleteResponse",
     "ConversationResponse",
     "MessageResponse",
     "ConversationDetailResponse",
