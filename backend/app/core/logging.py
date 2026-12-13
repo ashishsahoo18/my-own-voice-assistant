@@ -9,6 +9,7 @@ from typing import Any
 
 # Patterns to mask sensitive information
 SENSITIVE_PATTERNS = [
+    (re.compile(r'([a-zA-Z][a-zA-Z0-9+.\-]*://)([^\s:@/]+):([^\s@/]+)@'), r'\1***MASKED***:***MASKED***@'),
     (re.compile(r'(password["\']?\s*[:=]\s*["\'])([^"\']+)(["\'])', re.IGNORECASE), r'\1***MASKED***\3'),
     (re.compile(r'(token["\']?\s*[:=]\s*["\'])([^"\']+)(["\'])', re.IGNORECASE), r'\1***MASKED***\3'),
     (re.compile(r'(secret["\']?\s*[:=]\s*["\'])([^"\']+)(["\'])', re.IGNORECASE), r'\1***MASKED***\3'),
