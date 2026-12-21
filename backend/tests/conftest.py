@@ -227,21 +227,77 @@ from backend.app.core.limiter import limiter
 from backend.app.main import app
 from backend.app.services.ai_provider import AIProvider
 
-# In-memory test engine for isolated unit testing
-TEST_DB_URL = "sqlite:///:memory:"
+# Select test engine strictly according to validated OLIVER_TEST_MODE
+if _EXPECTED_TEST_MODE == "category_a":
+    TEST_DB_URL: str | None = "sqlite:///:memory:"
+    test_engine = create_engine(
+        TEST_DB_URL,
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+elif _EXPECTED_TEST_MODE == "category_b":
+    if app_engine.url.get_backend_name() != "postgresql":
+        raise RuntimeError(
+            "SECURITY ABORT: Category B test_engine expected PostgreSQL app_engine, "
+            f"got '{app_engine.url.get_backend_name()}'."
+        )
+    _validate_postgres_test_url(app_engine.url)
+    TEST_DB_URL = None
+    test_engine = app_engine
+else:
+    raise RuntimeError(f"SECURITY ABORT: Unsupported test mode '{_EXPECTED_TEST_MODE}'.")
 
-test_engine = create_engine(
-    TEST_DB_URL,
-    connect_args={"check_same_thread": False},
-    poolclass=StaticPool,
-)
 TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=test_engine)
+
+_CATEGORY_B_CLEANUP_TABLES = (
+    "messages",
+    "refresh_tokens",
+    "devices",
+    "conversations",
+    "users",
+)
+
+
+def _clean_postgres_test_tables() -> None:
+    """Safely delete rows from the 5 application tables in oliver_test without touching alembic_version."""
+    if _EXPECTED_TEST_MODE != "category_b":
+        raise RuntimeError("SECURITY ABORT: PostgreSQL cleanup invoked outside Category B mode.")
+    if test_engine is not app_engine:
+        raise RuntimeError("SECURITY ABORT: Category B cleanup engine mismatch.")
+
+    with test_engine.begin() as conn:
+        ident = conn.execute(
+            text("SELECT current_database(), current_user, inet_server_port()")
+        ).one()
+        if ident[0] != "oliver_test" or ident[1] != "oliver_test_user" or int(ident[2]) != 5432:
+            raise RuntimeError(
+                f"SECURITY ABORT: Refusing test cleanup on unexpected target ({ident[0]} as {ident[1]}:{ident[2]})."
+            )
+        for tbl in _CATEGORY_B_CLEANUP_TABLES:
+            conn.execute(text(f"DELETE FROM public.{tbl}"))
 
 
 class MockAIProvider(AIProvider):
     """Mock AI Provider for deterministic test execution."""
 
-    async def generate_response(self, prompt: str, system_prompt: str = "") -> tuple[str, float]:
+    def __init__(self) -> None:
+        self.last_history: list[dict[str, str]] | None = None
+        self.call_history: list[dict[str, object]] = []
+
+    async def generate_response(
+        self,
+        prompt: str,
+        system_prompt: str = "",
+        history: list[dict[str, str]] | None = None,
+    ) -> tuple[str, float]:
+        self.last_history = list(history) if history is not None else None
+        self.call_history.append(
+            {
+                "prompt": prompt,
+                "system_prompt": system_prompt,
+                "history": list(history) if history is not None else [],
+            }
+        )
         clean = prompt.strip().lower()
         if "hello" in clean or "hi" in clean:
             return "Hello! I am OLIVER, your personal AI assistant. How can I help you today?", 1.0
@@ -300,6 +356,11 @@ def pytest_sessionstart(session):
                     "SECURITY ABORT: Engine database file path mismatch between expected and actual target."
                 )
 
+        if test_engine.url.get_backend_name() != "sqlite":
+            raise RuntimeError("SECURITY ABORT: Category A test_engine is not SQLite.")
+        if test_engine.url.database not in (None, "", ":memory:"):
+            raise RuntimeError("SECURITY ABORT: Category A test_engine must use in-memory SQLite.")
+
     elif _EXPECTED_TEST_MODE == "category_b":
         if actual_backend != "postgresql":
             raise RuntimeError(
@@ -307,6 +368,11 @@ def pytest_sessionstart(session):
             )
 
         _validate_postgres_test_url(actual_url)
+
+        if test_engine is not app_engine or TestingSessionLocal.kw.get("bind") is not app_engine:
+            raise RuntimeError(
+                "SECURITY ABORT: Category B test_engine/TestingSessionLocal is not bound to PostgreSQL app_engine."
+            )
 
         # Parity check
         if (
@@ -327,6 +393,7 @@ def pytest_sessionstart(session):
                         current_database() AS curr_db,
                         current_user AS curr_user,
                         session_user AS sess_user,
+                        inet_server_port() AS server_port,
                         usesuper AS is_super,
                         pg_has_role(current_user, 'pg_database_owner', 'MEMBER') AS is_db_owner,
                         current_setting('transaction_read_only') AS tx_ro
@@ -349,6 +416,10 @@ def pytest_sessionstart(session):
             if row["sess_user"] != "oliver_test_user":
                 raise RuntimeError(
                     f"SECURITY ABORT: Session user is '{row['sess_user']}' instead of 'oliver_test_user'."
+                )
+            if int(row["server_port"]) != 5432:
+                raise RuntimeError(
+                    f"SECURITY ABORT: Connected on port '{row['server_port']}' instead of 5432."
                 )
             if bool(row["is_super"]):
                 raise RuntimeError("SECURITY ABORT: Test user has superuser privileges.")
@@ -386,6 +457,13 @@ def pytest_sessionstart(session):
                 )
 
 
+def pytest_sessionfinish(session, exitstatus):
+    """Dispose SQLAlchemy test/app engine pools cleanly at end of pytest session."""
+    test_engine.dispose()
+    if app_engine is not test_engine:
+        app_engine.dispose()
+
+
 @pytest.fixture(scope="session", autouse=True)
 def setup_test_environment():
     """Setup mock AI and disable rate limits for unit test execution."""
@@ -404,10 +482,21 @@ def setup_test_environment():
 
 @pytest.fixture(autouse=True)
 def init_test_db():
-    """Create fresh schema for each test function."""
-    Base.metadata.create_all(bind=test_engine)
-    yield
-    Base.metadata.drop_all(bind=test_engine)
+    """Initialize or clean schema per test strictly according to active test category."""
+    if _EXPECTED_TEST_MODE == "category_a":
+        Base.metadata.create_all(bind=test_engine)
+        try:
+            yield
+        finally:
+            Base.metadata.drop_all(bind=test_engine)
+    elif _EXPECTED_TEST_MODE == "category_b":
+        _clean_postgres_test_tables()
+        try:
+            yield
+        finally:
+            _clean_postgres_test_tables()
+    else:
+        raise RuntimeError(f"SECURITY ABORT: Unsupported test mode '{_EXPECTED_TEST_MODE}'.")
 
 
 @pytest.fixture
