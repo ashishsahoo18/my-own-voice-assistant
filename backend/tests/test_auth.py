@@ -128,3 +128,44 @@ def test_rate_limiting_enforced(client):
         assert last_status == 429
     finally:
         limiter.enabled = False
+
+
+def test_expired_malformed_and_inactive_auth_across_protected_endpoints(client, db_session):
+    """Expired JWT, malformed Bearer header, wrong token type, and inactive accounts are rejected."""
+    from datetime import timedelta
+    from sqlalchemy import select
+    from backend.app.core.security import create_access_token
+    from backend.app.models.user import User
+
+    reg_resp = client.post(
+        "/api/auth/register",
+        json={"email": "sec_edge@example.com", "password": "Password123!", "full_name": "Sec User"},
+    )
+    assert reg_resp.status_code == 201
+    refresh_tok = reg_resp.json()["refresh_token"]
+    user = db_session.execute(select(User).where(User.email == "sec_edge@example.com")).scalar_one()
+
+    expired_jwt = create_access_token(
+        subject=user.id,
+        claims={"email": user.email},
+        expires_delta=timedelta(minutes=-5),
+    )
+
+    for bad_headers in (
+        {},
+        {"Authorization": "Basic dXNlcjpwYXNz"},
+        {"Authorization": "Bearer "},
+        {"Authorization": f"Bearer {expired_jwt}"},
+        {"Authorization": f"Bearer {refresh_tok}"},
+    ):
+        assert client.get("/api/conversations", headers=bad_headers).status_code == 401
+        assert client.post("/api/chat", headers=bad_headers, json={"message": "Hi"}).status_code == 401
+
+    # Deactivate user -> valid access JWT must now receive 403 Forbidden
+    active_jwt = create_access_token(subject=user.id, claims={"email": user.email})
+    user.is_active = False
+    db_session.commit()
+
+    deactivated_headers = {"Authorization": f"Bearer {active_jwt}"}
+    assert client.get("/api/conversations", headers=deactivated_headers).status_code == 403
+    assert client.post("/api/chat", headers=deactivated_headers, json={"message": "Hi"}).status_code == 403
