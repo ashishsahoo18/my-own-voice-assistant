@@ -41,6 +41,16 @@ class ChatRequest(BaseModel):
             raise ValueError("Message cannot be empty or whitespace-only.")
         return cleaned
 
+    @field_validator("conversation_id")
+    @classmethod
+    def validate_conversation_id(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("conversation_id cannot be empty or whitespace-only.")
+        return cleaned
+
     @field_validator("request_id")
     @classmethod
     def validate_request_id(cls, value: Optional[str]) -> Optional[str]:
