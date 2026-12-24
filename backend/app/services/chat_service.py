@@ -290,11 +290,14 @@ class ChatService:
             now_mono = _monotonic_now()
             cached_resp = ChatService._get_cached_idempotency_response(cache_key, now_mono)
             if cached_resp is not None:
+                ChatService._release_session(db, expunge_loaded=True)
                 return cached_resp
 
             existing_inflight = _inflight_entries.get(cache_key)
             if existing_inflight is not None:
-                # Duplicate concurrent waiter: never overwrite initiator's coordination entry.
+                # Duplicate concurrent waiter: release DB session/connection before waiting,
+                # and never overwrite initiator's coordination entry.
+                ChatService._release_session(db, expunge_loaded=True)
                 wait_timeout = settings.OLLAMA_TIMEOUT + 15.0
                 try:
                     await asyncio.wait_for(
@@ -527,7 +530,9 @@ class ChatService:
             db=db, user=user, conversation_id=conversation_id
         )
         conversation.title = req.title
-        conversation.updated_at = datetime.now(timezone.utc)
+        conversation.updated_at = ChatService._next_turn_timestamps(
+            conversation.updated_at, False
+        )[0]
         try:
             db.commit()
             db.refresh(conversation)
