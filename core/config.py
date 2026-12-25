@@ -79,7 +79,7 @@ class VoiceSettings(BaseModel):
         default_factory=lambda: os.getenv("STT_ENGINE", "local_first").strip().lower()
     )
     fallback_external_allowed: bool = Field(
-        default_factory=lambda: os.getenv("VOICE_FALLBACK_EXTERNAL", "true").strip().lower() in {"1", "true", "yes", "on"}
+        default_factory=lambda: os.getenv("VOICE_FALLBACK_EXTERNAL", "false").strip().lower() in {"1", "true", "yes", "on"}
     )
 
 
