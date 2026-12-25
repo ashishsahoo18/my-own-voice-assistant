@@ -344,6 +344,28 @@ def test_ollama_provider_timeouts_connection_and_payload_validation(client, db_s
         assert r.status == ProviderStatus.TIMEOUT
         assert r.reply == UNAVAILABLE_MESSAGE
 
+        # 2b. WriteTimeout and PoolTimeout also classify as ProviderStatus.TIMEOUT cleanly
+        for timeout_exc in (
+            httpx.WriteTimeout("write timed out"),
+            httpx.PoolTimeout("pool timed out"),
+        ):
+            with patch(
+                "backend.app.services.ai_provider.httpx.AsyncClient",
+                side_effect=make_client_ctx(timeout_exc),
+            ):
+                r_to = await provider.generate_chat_result("hi?")
+            assert r_to.status == ProviderStatus.TIMEOUT
+            assert r_to.reply == UNAVAILABLE_MESSAGE
+
+        # 2c. Unexpected internal error classifies as INTERNAL_ERROR without leaking exception details
+        with patch(
+            "backend.app.services.ai_provider.httpx.AsyncClient",
+            side_effect=make_client_ctx(RuntimeError("internal secret socket error")),
+        ):
+            r_int = await provider.generate_chat_result("hi?")
+        assert r_int.status == ProviderStatus.INTERNAL_ERROR
+        assert r_int.reply == UNAVAILABLE_MESSAGE
+
         # 3. ConnectError
         with patch(
             "backend.app.services.ai_provider.httpx.AsyncClient",
@@ -459,6 +481,24 @@ def test_request_input_length_and_history_char_budget(client):
         ).status_code
         == 422
     )
+    assert (
+        client.post(
+            "/api/chat", headers=headers, json={"message": "Valid", "conversation_id": ""}
+        ).status_code
+        == 422
+    )
+    assert (
+        client.post(
+            "/api/chat", headers=headers, json={"message": "Valid", "conversation_id": "   "}
+        ).status_code
+        == 422
+    )
+    assert (
+        client.post(
+            "/api/chat", headers=headers, json={"message": "Valid", "conversation_id": "c" * 65}
+        ).status_code
+        == 422
+    )
 
     # Message count limit & character budget test:
     # Each MockAIProvider turn creates: user ("Prompt N - 1234567890", 21 chars)
@@ -516,6 +556,11 @@ def test_sensitive_data_filter_uri_and_secret_regression():
             "***MASKED***",
             ("abc", "xyz", "eyJabc.def.ghi", "rt123"),
         ),
+        (
+            "Unquoted password=rawpass123 token=rawtok456 jwt=eyJhbGciOiJIUzI1NiJ9 api_key=secretKey99=",
+            "password=***MASKED*** token=***MASKED*** jwt=***MASKED*** api_key=***MASKED***",
+            ("rawpass123", "rawtok456", "eyJhbGciOiJIUzI1NiJ9", "secretKey99="),
+        ),
     ]
 
     for raw_msg, expected_substr, forbidden_secrets in cases:
@@ -570,3 +615,22 @@ def test_global_exception_handler_http_validation_and_cancellation(client):
     fake_req = Request(scope)
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(global_exception_handler(fake_req, asyncio.CancelledError()))
+
+    # 5. Normal chat logs do not log private prompt content
+    captured_records: list[logging.LogRecord] = []
+
+    class CaptureHandler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            captured_records.append(record)
+
+    from backend.app.core.logging import logger as app_logger
+    cap = CaptureHandler()
+    app_logger.addHandler(cap)
+    try:
+        secret_prompt = "PRIVATE_PROMPT_CANARY_987654"
+        r_chat = client.post("/api/chat", headers=headers, json={"message": secret_prompt})
+        assert r_chat.status_code == 200
+        joined_logs = "\n".join(rec.getMessage() for rec in captured_records)
+        assert secret_prompt not in joined_logs
+    finally:
+        app_logger.removeHandler(cap)
