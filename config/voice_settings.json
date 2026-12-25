@@ -11,7 +11,7 @@
     "hey oliver",
     "hello oliver"
   ],
-  "wake_word_enabled": true,
+  "wake_word_enabled": false,
   "push_to_talk_enabled": true,
-  "fallback_external_allowed": true
+  "fallback_external_allowed": false
 }
