@@ -15,6 +15,7 @@ from desktop.api_client.exceptions import (
     BackendConnectionError,
     BackendRateLimitError,
     BackendServerError,
+    OLIVERClientError,
     TokenExpiredError,
 )
 
@@ -103,10 +104,12 @@ class OLIVERBackendClient:
             resp = self._send_chat_request(url, payload, headers)
         except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
             raise BackendConnectionError(f"Backend connection refused: {exc}") from exc
-        except httpx.ReadTimeout as exc:
+        except httpx.TimeoutException as exc:
             raise AmbiguousTimeoutError(
                 f"Backend chat generation timed out after request was sent (request_id={req_id})."
             ) from exc
+        except httpx.RequestError as exc:
+            raise BackendConnectionError(f"Backend request error: {exc}") from exc
 
         # Handle 401 retry with fresh token
         if resp.status_code == 401:
@@ -119,23 +122,14 @@ class OLIVERBackendClient:
                 raise
             except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
                 raise BackendConnectionError(f"Backend connection lost during refresh: {exc}") from exc
-            except httpx.ReadTimeout as exc:
+            except httpx.TimeoutException as exc:
                 raise AmbiguousTimeoutError(f"Chat retry timed out (request_id={req_id}).") from exc
+            except httpx.RequestError as exc:
+                raise BackendConnectionError(f"Backend request error during retry: {exc}") from exc
 
         if resp.status_code == 200:
             return resp.json()
-        elif resp.status_code == 401:
-            raise AuthenticationError("Authentication failed after token refresh.", status_code=401)
-        elif resp.status_code == 403:
-            raise AuthenticationError("Access forbidden: account inactive or unauthorized.", status_code=403)
-        elif resp.status_code == 404:
-            raise OLIVERClientError("Conversation not found or access denied.", status_code=404)
-        elif resp.status_code == 429:
-            raise BackendRateLimitError("Chat rate limit exceeded. Please wait a moment.", status_code=429)
-        elif resp.status_code >= 500:
-            raise BackendServerError(f"Backend chat error: {resp.text}", status_code=resp.status_code)
-        else:
-            raise OLIVERClientError(f"Unexpected chat response: {resp.text}", status_code=resp.status_code)
+        self._raise_for_http_error(resp, context="chat")
 
     def _send_chat_request(self, url: str, payload: dict[str, Any], headers: dict[str, str]) -> httpx.Response:
         """Internal helper for executing POST /api/chat."""
@@ -170,15 +164,115 @@ class OLIVERBackendClient:
             logger.warning("Reconciliation query failed: %s", exc)
             return None
 
-    def get_conversations(self) -> list[dict[str, Any]]:
-        """List conversations for authenticated user."""
+    def _raise_for_http_error(self, resp: httpx.Response, context: str = "request") -> None:
+        """Map HTTP error responses cleanly to typed OLIVERClientError subclasses."""
+        if resp.status_code == 401:
+            raise AuthenticationError("Authentication failed after token refresh.", status_code=401)
+        if resp.status_code == 403:
+            raise AuthenticationError("Access forbidden: account inactive or unauthorized.", status_code=403)
+        if resp.status_code == 404:
+            raise OLIVERClientError("Conversation not found or access denied.", status_code=404)
+        if resp.status_code == 409:
+            raise OLIVERClientError("Conversation was modified concurrently. Please retry.", status_code=409)
+        if resp.status_code == 429:
+            raise BackendRateLimitError("Rate limit exceeded. Please wait a moment.", status_code=429)
+        if resp.status_code >= 500:
+            raise BackendServerError(f"Backend {context} error: {resp.text}", status_code=resp.status_code)
+        raise OLIVERClientError(f"Unexpected {context} response: {resp.text}", status_code=resp.status_code)
+
+    def _request_with_auth_retry(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: Optional[dict[str, Any]] = None,
+        json_body: Optional[dict[str, Any]] = None,
+        context: str = "request",
+    ) -> Any:
+        """Execute an authenticated HTTP request with transparent 401 refresh and typed error mapping."""
         token = self.auth.get_valid_access_token(self._client, self.base_url)
         if not token:
             raise AuthenticationError("User is not authenticated.", status_code=401)
 
-        url = f"{self.base_url}/api/conversations"
+        url = f"{self.base_url}{path}"
         headers = {"Authorization": f"Bearer {token}"}
-        resp = self._client.get(url, headers=headers)
-        if resp.status_code == 200:
+
+        def _send() -> httpx.Response:
+            return self._client.request(method, url, headers=headers, params=params, json=json_body)
+
+        try:
+            resp = _send()
+        except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+            raise BackendConnectionError(f"Backend connection refused: {exc}") from exc
+        except httpx.TimeoutException as exc:
+            raise BackendConnectionError(f"Backend request timed out: {exc}") from exc
+        except httpx.RequestError as exc:
+            raise BackendConnectionError(f"Backend request failed: {exc}") from exc
+
+        if resp.status_code == 401:
+            new_token = self.auth.refresh_tokens(self._client, self.base_url, force=True)
+            headers["Authorization"] = f"Bearer {new_token}"
+            try:
+                resp = _send()
+            except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+                raise BackendConnectionError(f"Backend connection lost during refresh: {exc}") from exc
+            except httpx.TimeoutException as exc:
+                raise BackendConnectionError(f"Backend request timed out during retry: {exc}") from exc
+            except httpx.RequestError as exc:
+                raise BackendConnectionError(f"Backend request failed during retry: {exc}") from exc
+
+        if 200 <= resp.status_code < 300:
             return resp.json()
-        raise OLIVERClientError(f"Failed to fetch conversations: {resp.text}", status_code=resp.status_code)
+        self._raise_for_http_error(resp, context=context)
+
+    def get_conversations(self, limit: int = 50, offset: int = 0) -> list[dict[str, Any]]:
+        """List conversations for authenticated user with pagination."""
+        return self._request_with_auth_retry(
+            "GET",
+            "/api/conversations",
+            params={"limit": limit, "offset": offset},
+            context="conversations",
+        )
+
+    def create_conversation(self, title: Optional[str] = None) -> dict[str, Any]:
+        """Create a new conversation for the authenticated user."""
+        payload = {"title": title} if title is not None else {}
+        return self._request_with_auth_retry(
+            "POST",
+            "/api/conversations",
+            json_body=payload,
+            context="conversation creation",
+        )
+
+    def get_conversation(self, conversation_id: str) -> dict[str, Any]:
+        """Retrieve metadata for a single conversation."""
+        return self._request_with_auth_retry(
+            "GET",
+            f"/api/conversations/{conversation_id}",
+            context="conversation retrieval",
+        )
+
+    def update_conversation(self, conversation_id: str, title: str) -> dict[str, Any]:
+        """Update title on an owned conversation."""
+        return self._request_with_auth_retry(
+            "PATCH",
+            f"/api/conversations/{conversation_id}",
+            json_body={"title": title},
+            context="conversation update",
+        )
+
+    def delete_conversation(self, conversation_id: str) -> dict[str, Any]:
+        """Delete an owned conversation."""
+        return self._request_with_auth_retry(
+            "DELETE",
+            f"/api/conversations/{conversation_id}",
+            context="conversation deletion",
+        )
+
+    def get_conversation_messages(self, conversation_id: str) -> dict[str, Any]:
+        """Retrieve ordered messages for a conversation."""
+        return self._request_with_auth_retry(
+            "GET",
+            f"/api/conversations/{conversation_id}/messages",
+            context="conversation messages",
+        )
