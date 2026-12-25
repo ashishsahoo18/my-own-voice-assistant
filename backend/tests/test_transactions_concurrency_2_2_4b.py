@@ -466,3 +466,75 @@ def test_cancellation_during_phase2_and_phase3_and_persistence_failure(db_sessio
         ]
     finally:
         s_verify.close()
+
+
+def test_duplicate_waiter_and_health_check_release_db_before_await(client, db_session):
+    """Duplicate idempotency waiters and /api/health both release DB pool connections before awaiting."""
+    SessionFactory = _session_factory(db_session)
+    user = _create_user_row(db_session, "waiter_pool@example.com")
+    pool_obj = db_session.get_bind().pool
+
+    # 1. Verify /api/health releases DB connection before awaiting ai_provider.check_health()
+    import backend.app.routers.health as health_mod
+
+    health_obs = {}
+
+    async def inspecting_health():
+        if hasattr(pool_obj, "checkedout"):
+            health_obs["checkedout"] = pool_obj.checkedout()
+        health_obs["db_tx"] = db_session.in_transaction()
+        return True, "llama3.2", ""
+
+    if db_session.in_transaction():
+        db_session.rollback()
+    db_session.close()
+    with patch.object(health_mod.ai_provider, "check_health", new=inspecting_health):
+        h_resp = client.get("/api/health")
+    assert h_resp.status_code == 200
+    assert health_obs["db_tx"] is False
+    if "checkedout" in health_obs:
+        assert health_obs["checkedout"] == 0
+
+    # 2. Verify concurrent duplicate request_id waiter releases its DB session/connection before waiting
+    async def run_waiter_pool_check():
+        ChatService.clear_idempotency_cache()
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        waiter_obs = {}
+
+        async def slow_ai(prompt: str, history=None):
+            entered.set()
+            await release.wait()
+            return "Pool-safe coalesced reply", 5.0
+
+        db_init = SessionFactory()
+        db_wait = SessionFactory()
+        try:
+            # Simulate FastAPI dependency pre-query (like get_current_user) opening a DB transaction on db_wait
+            db_wait.execute(select(User).where(User.id == user.id)).scalar_one()
+            assert db_wait.in_transaction() is True
+
+            with patch.object(chat_service_mod.ai_provider, "generate_response", new=slow_ai):
+                req = ChatRequest(message="Coalesce pool", request_id="waiter-pool-key")
+                t_init = asyncio.create_task(ChatService.process_chat(db_init, user, req))
+                await entered.wait()
+
+                t_wait = asyncio.create_task(ChatService.process_chat(db_wait, user, req))
+                await asyncio.sleep(0)
+
+                waiter_obs["wait_in_tx"] = db_wait.in_transaction()
+                if hasattr(pool_obj, "checkedout"):
+                    waiter_obs["checkedout_during_wait"] = pool_obj.checkedout()
+
+                release.set()
+                r1, r2 = await asyncio.gather(t_init, t_wait)
+                assert r1 == r2
+        finally:
+            db_init.close()
+            db_wait.close()
+
+        assert waiter_obs["wait_in_tx"] is False
+        if "checkedout_during_wait" in waiter_obs:
+            assert waiter_obs["checkedout_during_wait"] == 0
+
+    asyncio.run(run_waiter_pool_check())
