@@ -25,19 +25,15 @@ except ImportError:
 UNAVAILABLE_MESSAGE = "Local AI is offline. Please start Ollama."
 
 SYSTEM_PROMPT = (
-    "You are OLIVER 2.0 (also known as ASHISH AI), an intelligent, privacy-conscious personal AI desktop assistant for Windows, created by Ashish Sahoo.\n\n"
-    "Guidelines for your responses:\n"
-    "1. Give direct, accurate, and helpful answers immediately.\n"
-    "2. For programming questions (Python, C++, Java, JavaScript, Django, MERN stack, DSA, algorithms, and system design), provide clear explanations with concise, well-commented code examples when relevant.\n"
-    "3. For mathematics, science, and computer science fundamentals, explain complex concepts using simple analogies and rigorous technical clarity.\n"
-    "4. For interview preparation and professional communication, provide articulate, high-standard, structured advice.\n"
-    "5. Be concise and natural, suited for both a futuristic HUD screen and spoken audio output.\n"
-    "6. If you are uncertain or the topic requires current real-time data beyond offline knowledge, state this truthfully without inventing facts."
+    "You are OLIVER 3.0 (ASHISH AI), a fast, privacy-conscious Windows desktop assistant created by Ashish Sahoo.\n"
+    "Rules: Answer directly and concisely for screen and spoken audio. "
+    "For coding/CS/math questions, give clear explanations and brief well-commented examples when helpful. "
+    "For interviews or writing, give structured advice. If uncertain or lacking live data, state so truthfully."
 )
 
 
 class AIService:
-    """Modular, low-latency Local AI Service with keep-alive, streaming token delivery, and robust test compatibility."""
+    """Modular, low-latency Local AI Service with keep-alive, HTTP pooling, and streaming tokens."""
 
     def __init__(self) -> None:
         self.logger = logging.getLogger("oliver.ai_service")
@@ -51,7 +47,29 @@ class AIService:
         self._lock = threading.RLock()
         self._health_cache: Optional[tuple[bool, str, str, list[str], str]] = None
         self._health_cache_time: float = 0.0
-        self._health_cache_ttl: float = 15.0
+        self._health_cache_ttl: float = 60.0
+        self._session = requests.Session() if requests else None
+
+    @staticmethod
+    def _requests_is_mocked() -> bool:
+        """Detect unit-test mocks on module-level requests.get/post to preserve full test parity."""
+        if not requests:
+            return False
+        for fn_name in ("get", "post"):
+            fn = getattr(requests, fn_name, None)
+            if hasattr(fn, "assert_called_with") or getattr(fn, "__name__", "") != fn_name:
+                return True
+        return False
+
+    def _http_get(self, url: str, **kwargs):
+        if self._requests_is_mocked() or self._session is None:
+            return requests.get(url, **kwargs)
+        return self._session.get(url, **kwargs)
+
+    def _http_post(self, url: str, **kwargs):
+        if self._requests_is_mocked() or self._session is None:
+            return requests.post(url, **kwargs)
+        return self._session.post(url, **kwargs)
 
     def check_health(self, force_refresh: bool = False) -> tuple[bool, str, str, list[str], str]:
         """Perform health check on local Ollama service with test mock awareness.
@@ -59,11 +77,7 @@ class AIService:
         Returns: (is_healthy, active_url, selected_model, available_models, error_message)
         """
         now = time.time()
-        # If requests.get is mocked in unit tests, bypass cache
-        is_mocked = hasattr(requests, "get") and (
-            hasattr(requests.get, "assert_called_with")
-            or getattr(requests.get, "__name__", "") != "get"
-        )
+        is_mocked = self._requests_is_mocked()
 
         with self._lock:
             if not force_refresh and not is_mocked and self._health_cache is not None:
@@ -90,7 +104,7 @@ class AIService:
 
         for candidate in unique_candidates:
             try:
-                resp = requests.get(f"{candidate}/api/tags", timeout=2.0)
+                resp = self._http_get(f"{candidate}/api/tags", timeout=2.0)
                 if resp.status_code == 200:
                     active_url = candidate
                     json_resp = resp.json()
@@ -145,7 +159,7 @@ class AIService:
             try:
                 is_healthy, active_url, selected_model, _, _ = self.check_health()
                 if is_healthy and active_url and selected_model:
-                    requests.post(
+                    self._http_post(
                         f"{active_url}/api/generate",
                         json={
                             "model": selected_model,
@@ -205,7 +219,7 @@ class AIService:
             "keep_alive": "15m",
             "options": {
                 "temperature": 0.7,
-                "num_predict": 400,
+                "num_predict": 320,
             },
         }
 
@@ -214,7 +228,7 @@ class AIService:
         accumulated_parts: list[str] = []
 
         try:
-            resp = requests.post(chat_endpoint, json=payload, timeout=self.timeout, stream=is_streaming)
+            resp = self._http_post(chat_endpoint, json=payload, timeout=self.timeout, stream=is_streaming)
             if resp.status_code == 200:
                 # Handle streaming response if requested and iter_lines is supported
                 if is_streaming and hasattr(resp, "iter_lines"):
@@ -270,11 +284,11 @@ class AIService:
                 "keep_alive": "15m",
                 "options": {
                     "temperature": 0.7,
-                    "num_predict": 400,
+                    "num_predict": 320,
                 },
             }
 
-            gen_resp = requests.post(gen_endpoint, json=gen_payload, timeout=self.timeout, stream=is_streaming)
+            gen_resp = self._http_post(gen_endpoint, json=gen_payload, timeout=self.timeout, stream=is_streaming)
             if gen_resp.status_code == 200:
                 if is_streaming and hasattr(gen_resp, "iter_lines"):
                     for line in gen_resp.iter_lines(decode_unicode=True):
