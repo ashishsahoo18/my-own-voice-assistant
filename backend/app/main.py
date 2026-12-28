@@ -145,11 +145,23 @@ def _verify_startup_schema() -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Application lifespan context: verify schema readiness before accepting requests."""
+    """Application lifespan context: verify schema readiness, pre-warm Ollama, and close pools cleanly."""
+    from backend.app.services.ai_provider import ai_provider
+
     logger.info("Verifying database schema readiness for OLIVER 3.0...")
     _verify_startup_schema()
+    warmup_task = None
+    if hasattr(ai_provider, "warmup"):
+        warmup_task = asyncio.create_task(ai_provider.warmup())
     logger.info("OLIVER 3.0 Central Backend started successfully on %s:%d", settings.HOST, settings.PORT)
     yield
+    if warmup_task is not None and not warmup_task.done():
+        warmup_task.cancel()
+    if hasattr(ai_provider, "aclose"):
+        try:
+            await ai_provider.aclose()
+        except Exception:
+            pass
     logger.info("Shutting down OLIVER 3.0 Central Backend...")
 
 
