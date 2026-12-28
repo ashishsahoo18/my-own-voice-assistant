@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import threading
 import uuid
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import httpx
 
@@ -134,6 +136,124 @@ class OLIVERBackendClient:
     def _send_chat_request(self, url: str, payload: dict[str, Any], headers: dict[str, str]) -> httpx.Response:
         """Internal helper for executing POST /api/chat."""
         return self._client.post(url, json=payload, headers=headers)
+
+    def chat_stream(
+        self,
+        message: str,
+        conversation_id: Optional[str] = None,
+        request_id: Optional[str] = None,
+        on_token: Optional[Callable[[str], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> dict[str, Any]:
+        """Stream chat tokens from POST /api/chat/stream with automatic fallback to POST /api/chat."""
+        token = self.auth.get_valid_access_token(self._client, self.base_url)
+        if not token:
+            raise AuthenticationError("User is not authenticated. Please log in.", status_code=401)
+
+        req_id = request_id or str(uuid.uuid4())
+        url = f"{self.base_url}/api/chat/stream"
+        payload = {
+            "message": message,
+            "conversation_id": conversation_id,
+            "request_id": req_id,
+        }
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "X-Request-ID": req_id,
+            "Content-Type": "application/json",
+        }
+
+        for attempt in range(2):
+            tokens_seen: list[str] = []
+            try:
+                with self._client.stream("POST", url, json=payload, headers=headers) as resp:
+                    if resp.status_code == 401 and attempt == 0:
+                        new_token = self.auth.refresh_tokens(self._client, self.base_url, force=True)
+                        headers["Authorization"] = f"Bearer {new_token}"
+                        continue
+                    if resp.status_code in (404, 405):
+                        fallback_resp = self.chat(
+                            message=message,
+                            conversation_id=conversation_id,
+                            request_id=req_id,
+                        )
+                        if on_token and fallback_resp.get("reply"):
+                            on_token(str(fallback_resp["reply"]))
+                        return fallback_resp
+                    if resp.status_code != 200:
+                        # Trigger body read for proper HTTP error mapping
+                        resp.read()
+                        self._raise_for_http_error(resp, context="chat stream")
+
+                    done_payload: Optional[dict[str, Any]] = None
+                    for line in resp.iter_lines():
+                        if cancel_event and cancel_event.is_set():
+                            break
+                        if not line:
+                            continue
+                        try:
+                            event = json.loads(line)
+                        except ValueError:
+                            continue
+                        if not isinstance(event, dict):
+                            continue
+
+                        ev_type = event.get("type")
+                        if ev_type == "token":
+                            delta = str(event.get("delta") or "")
+                            if delta:
+                                tokens_seen.append(delta)
+                                if on_token:
+                                    on_token(delta)
+                        elif ev_type == "error":
+                            status_code = int(event.get("status_code") or 500)
+                            detail = str(event.get("detail") or "Streaming error.")
+                            if status_code == 404:
+                                raise OLIVERClientError(detail, status_code=404)
+                            if status_code == 409:
+                                raise OLIVERClientError(detail, status_code=409)
+                            if status_code == 401:
+                                raise AuthenticationError(detail, status_code=401)
+                            raise BackendServerError(detail, status_code=status_code)
+                        elif ev_type == "done":
+                            done_payload = event
+                            break
+
+                    if cancel_event and cancel_event.is_set():
+                        return {
+                            "conversation_id": conversation_id or "",
+                            "reply": "".join(tokens_seen),
+                            "latency_ms": 0.0,
+                            "model": "",
+                            "cancelled": True,
+                        }
+                    if done_payload is not None:
+                        if not tokens_seen and done_payload.get("reply") and on_token:
+                            on_token(str(done_payload["reply"]))
+                        return {
+                            "conversation_id": done_payload.get("conversation_id", ""),
+                            "reply": done_payload.get("reply", "".join(tokens_seen)),
+                            "latency_ms": float(done_payload.get("latency_ms") or 0.0),
+                            "ttft_ms": done_payload.get("ttft_ms"),
+                            "model": str(done_payload.get("model") or ""),
+                        }
+                    raise AmbiguousTimeoutError(
+                        f"Stream closed before completion confirmation (request_id={req_id})."
+                    )
+            except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+                raise BackendConnectionError(f"Backend connection refused: {exc}") from exc
+            except httpx.TimeoutException as exc:
+                raise AmbiguousTimeoutError(
+                    f"Backend chat stream timed out (request_id={req_id})."
+                ) from exc
+            except httpx.RequestError as exc:
+                if tokens_seen:
+                    raise AmbiguousTimeoutError(
+                        f"Backend stream interrupted mid-response (request_id={req_id})."
+                    ) from exc
+                raise BackendConnectionError(f"Backend request error: {exc}") from exc
+
+        raise AuthenticationError("Authentication failed after token refresh.", status_code=401)
 
     def reconcile_conversation(
         self,
