@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import time
 import uuid
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import Dict, List, Optional, Tuple
+from typing import AsyncIterator, Dict, List, Optional, Tuple
 
 from fastapi import HTTPException, status
 from sqlalchemy import select, update
@@ -488,6 +489,247 @@ class ChatService:
                 inflight.error = exc
             raise
         finally:
+            if is_initiator and cache_key and inflight is not None:
+                if _inflight_entries.get(cache_key) is inflight:
+                    _inflight_entries.pop(cache_key, None)
+                inflight.event.set()
+
+    @staticmethod
+    async def stream_chat(
+        db: Session, user: User, req: ChatRequest
+    ) -> AsyncIterator[str]:
+        """Stream NDJSON chat events cleanly across 3 short-session phases with CAS & idempotency."""
+        user_id = str(user.id)
+        cache_key: Optional[str] = None
+        inflight: Optional[_InFlightRequest] = None
+        is_initiator = False
+
+        if req.request_id:
+            cache_key = f"{user_id}:{req.request_id}"
+            now_mono = _monotonic_now()
+            cached_resp = ChatService._get_cached_idempotency_response(cache_key, now_mono)
+            if cached_resp is not None:
+                ChatService._release_session(db, expunge_loaded=True)
+                yield json.dumps({
+                    "type": "done",
+                    "conversation_id": cached_resp.conversation_id,
+                    "reply": cached_resp.reply,
+                    "latency_ms": cached_resp.latency_ms,
+                    "ttft_ms": 0.0,
+                    "model": cached_resp.model,
+                    "cached": True,
+                }) + "\n"
+                return
+
+            existing_inflight = _inflight_entries.get(cache_key)
+            if existing_inflight is not None:
+                ChatService._release_session(db, expunge_loaded=True)
+                wait_timeout = settings.OLLAMA_TIMEOUT + 15.0
+                try:
+                    await asyncio.wait_for(existing_inflight.event.wait(), timeout=wait_timeout)
+                except asyncio.TimeoutError:
+                    yield json.dumps({"type": "error", "status_code": 504, "detail": "Duplicate chat request is still processing."}) + "\n"
+                    return
+                if existing_inflight.response is not None:
+                    r = existing_inflight.response
+                    yield json.dumps({
+                        "type": "done",
+                        "conversation_id": r.conversation_id,
+                        "reply": r.reply,
+                        "latency_ms": r.latency_ms,
+                        "ttft_ms": 0.0,
+                        "model": r.model,
+                        "cached": True,
+                    }) + "\n"
+                    return
+                detail = "Concurrent chat request failed or was cancelled."
+                code = 503
+                if isinstance(existing_inflight.error, HTTPException):
+                    detail = str(existing_inflight.error.detail)
+                    code = int(existing_inflight.error.status_code)
+                yield json.dumps({"type": "error", "status_code": code, "detail": detail}) + "\n"
+                return
+
+            inflight = _InFlightRequest()
+            _inflight_entries[cache_key] = inflight
+            is_initiator = True
+
+        try:
+            clean_prompt = req.message.strip()
+            conv_id: str
+            conv_title: str
+            history: List[Dict[str, str]]
+            snapshot_updated_at: Optional[datetime] = None
+            is_new_conversation = False
+
+            # Phase 1: short read transaction, released before opening Ollama stream
+            try:
+                if req.conversation_id:
+                    conversation = ChatService._get_owned_conversation_by_id(
+                        db=db,
+                        user_id=user_id,
+                        conversation_id=req.conversation_id,
+                    )
+                    conv_id = conversation.id
+                    conv_title = conversation.title
+                    snapshot_updated_at = conversation.updated_at
+                    history = ChatService._get_recent_history(
+                        db=db,
+                        user_id=user_id,
+                        conversation_id=conv_id,
+                    )
+                else:
+                    is_new_conversation = True
+                    conv_id = str(uuid.uuid4())
+                    conv_title = clean_prompt[:40] if clean_prompt else "New Chat"
+                    history = []
+            finally:
+                ChatService._release_session(db, expunge_loaded=True)
+
+            # Phase 2: stream tokens incrementally (zero DB connections held)
+            ai_result: Optional[AIResult] = None
+            ttft_ms: Optional[float] = None
+            stream_fn = getattr(ai_provider, "stream_chat_result", None)
+            if callable(stream_fn):
+                async for item in stream_fn(clean_prompt, history=history):
+                    kind = item.get("type")
+                    if kind == "token":
+                        delta = item.get("delta")
+                        if delta:
+                            yield json.dumps({"type": "token", "delta": delta}) + "\n"
+                    elif kind == "result":
+                        ai_result = item.get("result")
+                        ttft_ms = item.get("ttft_ms")
+            else:
+                ai_result = await ChatService._invoke_provider(clean_prompt, history)
+                if ai_result.is_success and ai_result.reply:
+                    yield json.dumps({"type": "token", "delta": ai_result.reply}) + "\n"
+
+            if ai_result is None or not ai_result.is_success:
+                err_reply = ai_result.reply if ai_result else "Local AI is offline. Please start Ollama."
+                err_latency = ai_result.latency_ms if ai_result else 0.0
+                err_model = ai_result.model if ai_result else f"ollama/{settings.OLLAMA_MODEL}"
+                unavail_resp = ChatResponse(
+                    conversation_id=conv_id if not is_new_conversation else "",
+                    reply=err_reply,
+                    latency_ms=err_latency,
+                    model=err_model,
+                )
+                if inflight is not None:
+                    inflight.response = unavail_resp
+                yield json.dumps({
+                    "type": "done",
+                    "conversation_id": unavail_resp.conversation_id,
+                    "reply": unavail_resp.reply,
+                    "latency_ms": unavail_resp.latency_ms,
+                    "ttft_ms": ttft_ms,
+                    "model": unavail_resp.model,
+                    "unavailable": True,
+                }) + "\n"
+                return
+
+            # Phase 3: atomic persistence + optimistic CAS
+            user_ts, assistant_ts = ChatService._next_turn_timestamps(
+                snapshot_updated_at, is_new_conversation
+            )
+            user_msg = Message(
+                conversation_id=conv_id,
+                user_id=user_id,
+                role="user",
+                content=clean_prompt,
+                created_at=user_ts,
+            )
+            assistant_msg = Message(
+                conversation_id=conv_id,
+                user_id=user_id,
+                role="assistant",
+                content=ai_result.reply,
+                latency_ms=ai_result.latency_ms,
+                created_at=assistant_ts,
+            )
+            try:
+                if is_new_conversation:
+                    db.add(Conversation(
+                        id=conv_id,
+                        user_id=user_id,
+                        title=conv_title,
+                        created_at=user_ts,
+                        updated_at=assistant_ts,
+                    ))
+                else:
+                    cas_res = db.execute(
+                        update(Conversation)
+                        .where(
+                            Conversation.id == conv_id,
+                            Conversation.user_id == user_id,
+                            Conversation.updated_at == snapshot_updated_at,
+                        )
+                        .values(updated_at=assistant_ts)
+                    )
+                    if cas_res.rowcount != 1:
+                        still_owned = db.execute(
+                            select(Conversation.id).where(
+                                Conversation.id == conv_id,
+                                Conversation.user_id == user_id,
+                            )
+                        ).scalar_one_or_none()
+                        db.rollback()
+                        if still_owned is None:
+                            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Conversation not found or access denied.")
+                        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Conversation was modified concurrently. Please retry.")
+
+                db.add(user_msg)
+                db.add(assistant_msg)
+                db.commit()
+            except HTTPException as exc:
+                if inflight is not None:
+                    inflight.error = exc
+                yield json.dumps({"type": "error", "status_code": exc.status_code, "detail": exc.detail}) + "\n"
+                return
+            except SQLAlchemyError as exc:
+                db.rollback()
+                logger.error("Streaming chat turn persistence failed (%s)", type(exc).__name__)
+                http_err = HTTPException(status_code=500, detail="Database error while saving chat turn.")
+                if inflight is not None:
+                    inflight.error = http_err
+                yield json.dumps({"type": "error", "status_code": 500, "detail": http_err.detail}) + "\n"
+                return
+            finally:
+                ChatService._release_session(db)
+
+            resp = ChatResponse(
+                conversation_id=conv_id,
+                reply=ai_result.reply,
+                latency_ms=ai_result.latency_ms,
+                model=ai_result.model,
+            )
+            if cache_key:
+                ChatService._store_idempotency_response(cache_key, resp, _monotonic_now())
+            if inflight is not None:
+                inflight.response = resp
+
+            yield json.dumps({
+                "type": "done",
+                "conversation_id": resp.conversation_id,
+                "reply": resp.reply,
+                "latency_ms": resp.latency_ms,
+                "ttft_ms": ttft_ms,
+                "model": resp.model,
+            }) + "\n"
+        except HTTPException as exc:
+            if inflight is not None:
+                inflight.error = exc
+            yield json.dumps({"type": "error", "status_code": exc.status_code, "detail": exc.detail}) + "\n"
+        except asyncio.CancelledError:
+            if isinstance(db, Session) and db.in_transaction():
+                db.rollback()
+            raise
+        except BaseException as exc:
+            if inflight is not None:
+                inflight.error = exc
+            yield json.dumps({"type": "error", "status_code": 503, "detail": "AI streaming interrupted."}) + "\n"
+        finally:
+            ChatService._release_session(db)
             if is_initiator and cache_key and inflight is not None:
                 if _inflight_entries.get(cache_key) is inflight:
                     _inflight_entries.pop(cache_key, None)
