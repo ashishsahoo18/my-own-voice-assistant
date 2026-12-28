@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import List, Optional
 
 from fastapi import APIRouter, Body, Depends, Query, Request, status
+from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
 from backend.app.core.config import settings
@@ -36,6 +37,21 @@ async def chat(
 ):
     """Send a chat message and receive an AI response."""
     return await ChatService.process_chat(db=db, user=current_user, req=body)
+
+
+@router.post("/chat/stream")
+@limiter.limit(settings.RATE_LIMIT_CHAT)
+async def chat_stream(
+    request: Request,
+    body: ChatRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Stream incremental NDJSON chat tokens while keeping POST /api/chat intact."""
+    return StreamingResponse(
+        ChatService.stream_chat(db=db, user=current_user, req=body),
+        media_type="application/x-ndjson",
+    )
 
 
 @router.post(
