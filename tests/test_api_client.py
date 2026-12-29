@@ -406,6 +406,100 @@ class TestOLIVERBackendClientMatrix(unittest.TestCase):
         self.assertNotIn("SUPER-SECRET-ACCESS-JWT-999", client_repr)
         self.assertNotIn("SUPER-SECRET-ACCESS-JWT-999", auth_repr)
 
+    # -------------------------------------------------------------------------
+    # Scenario 16: Conversation CRUD, Pagination, 404/409/WriteTimeout Handling
+    # -------------------------------------------------------------------------
+    def test_16_conversation_crud_pagination_and_error_classification(self) -> None:
+        seen_calls = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen_calls.append((request.method, str(request.url)))
+            auth_h = request.headers.get("Authorization", "")
+            if request.url.path == "/api/auth/refresh":
+                return httpx.Response(
+                    200,
+                    json={
+                        "access_token": "refreshed-jwt-16",
+                        "refresh_token": "rotated-refresh-16",
+                        "token_type": "bearer",
+                        "expires_in": 900,
+                    },
+                )
+            if request.url.path == "/api/conversations" and request.method == "GET":
+                if "expired" in auth_h:
+                    return httpx.Response(401, json={"detail": "expired"})
+                return httpx.Response(
+                    200,
+                    json=[{"id": "c1", "title": "First", "created_at": "2026-12-01T00:00:00Z", "updated_at": "2026-12-01T00:00:00Z"}],
+                )
+            if request.url.path == "/api/conversations" and request.method == "POST":
+                return httpx.Response(
+                    201,
+                    json={"id": "c2", "title": "Created", "created_at": "2026-12-01T00:00:00Z", "updated_at": "2026-12-01T00:00:00Z"},
+                )
+            if request.url.path == "/api/conversations/c2" and request.method == "GET":
+                return httpx.Response(
+                    200,
+                    json={"id": "c2", "title": "Created", "created_at": "2026-12-01T00:00:00Z", "updated_at": "2026-12-01T00:00:00Z"},
+                )
+            if request.url.path == "/api/conversations/c2" and request.method == "PATCH":
+                return httpx.Response(
+                    200,
+                    json={"id": "c2", "title": "Renamed", "created_at": "2026-12-01T00:00:00Z", "updated_at": "2026-12-01T00:01:00Z"},
+                )
+            if request.url.path == "/api/conversations/c2" and request.method == "DELETE":
+                return httpx.Response(
+                    200,
+                    json={"id": "c2", "deleted": True, "message": "Conversation deleted successfully."},
+                )
+            if request.url.path == "/api/chat":
+                if "trigger-404" in request.content.decode():
+                    return httpx.Response(404, json={"detail": "Conversation not found or access denied."})
+                return httpx.Response(409, json={"detail": "Conversation was modified concurrently. Please retry."})
+            return httpx.Response(404, json={"detail": "Not found"})
+
+        transport = httpx.MockTransport(handler)
+        mock_http = httpx.Client(transport=transport)
+        self.auth_manager.set_session("crud@example.com", "expired-jwt", expires_in=900)
+        self.token_store.save_refresh_token("crud@example.com", "refresh-16")
+        client = OLIVERBackendClient(auth_manager=self.auth_manager, http_client=mock_http)
+
+        # Transparent 401 refresh + pagination query params on get_conversations
+        items = client.get_conversations(limit=10, offset=20)
+        self.assertEqual(len(items), 1)
+        self.assertIn("limit=10", seen_calls[-1][1])
+        self.assertIn("offset=20", seen_calls[-1][1])
+
+        # Conversation CRUD methods
+        created = client.create_conversation(title="Created")
+        self.assertEqual(created["id"], "c2")
+        fetched = client.get_conversation("c2")
+        self.assertEqual(fetched["title"], "Created")
+        updated = client.update_conversation("c2", "Renamed")
+        self.assertEqual(updated["title"], "Renamed")
+        deleted = client.delete_conversation("c2")
+        self.assertTrue(deleted["deleted"])
+
+        # 404 & 409 raise OLIVERClientError (previously crashed with NameError on missing import)
+        with self.assertRaises(OLIVERClientError) as e404:
+            client.chat("Hello", conversation_id="trigger-404")
+        self.assertEqual(e404.exception.status_code, 404)
+
+        with self.assertRaises(OLIVERClientError) as e409:
+            client.chat("Hello", conversation_id="trigger-409")
+        self.assertEqual(e409.exception.status_code, 409)
+
+        # WriteTimeout classifies safely as AmbiguousTimeoutError
+        def write_timeout_handler(request: httpx.Request) -> httpx.Response:
+            raise httpx.WriteTimeout("write timed out")
+
+        wt_client = OLIVERBackendClient(
+            auth_manager=self.auth_manager,
+            http_client=httpx.Client(transport=httpx.MockTransport(write_timeout_handler)),
+        )
+        with self.assertRaises(AmbiguousTimeoutError):
+            wt_client.chat("Timeout check")
+
 
 if __name__ == "__main__":
     unittest.main()
