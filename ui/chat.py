@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import re
 import threading
+import time
 import tkinter as tk
+import uuid
 from datetime import datetime
 from typing import Callable, Optional, Any
 
@@ -60,10 +62,10 @@ class CommandConsoleEntry(ctk.CTkFrame):
 
         super().__init__(
             parent,
-            fg_color="#091224",
+            fg_color="#101329",
             border_width=1,
             border_color=cfg["border"],
-            corner_radius=12,
+            corner_radius=14,
         )
         self.pack(fill="x", pady=6, padx=8)
 
@@ -204,13 +206,15 @@ class CommandConsolePanel(ctk.CTkFrame):
         on_state_change: Optional[StateCallback] = None,
         request_confirmation: Optional[Callable] = None,
         event_bridge: Optional[UIEventQueue] = None,
+        on_telemetry_update: Optional[Callable[[dict[str, Any]], None]] = None,
+        on_turn_complete: Optional[Callable[[dict[str, Any]], None]] = None,
     ) -> None:
         super().__init__(
             master,
-            fg_color="#060c19",
-            corner_radius=18,
+            fg_color="#080B1C",
+            corner_radius=16,
             border_width=1,
-            border_color="#101c33",
+            border_color="#1E2448",
         )
 
         self.assistant = assistant
@@ -218,6 +222,8 @@ class CommandConsolePanel(ctk.CTkFrame):
         self.voice_manager = voice_manager or VoiceManager()
         self.on_state_change = on_state_change
         self.request_confirmation = request_confirmation
+        self.on_telemetry_update = on_telemetry_update
+        self.on_turn_complete = on_turn_complete
         self.session_id = self.store.get_or_create_session()
         self._owns_event_bridge = event_bridge is None
         self.event_bridge = event_bridge or UIEventQueue()
@@ -230,6 +236,7 @@ class CommandConsolePanel(ctk.CTkFrame):
         self._request_in_flight = False
         self._confirmation_in_flight = False
         self._voice_listening_in_flight = False
+        self._active_stream_cancel_event: Optional[threading.Event] = None
         self.status_var = ctk.StringVar(value="READY")
         self.transcript_var = ctk.StringVar(value="Awaiting command...")
 
@@ -302,10 +309,10 @@ class CommandConsolePanel(ctk.CTkFrame):
         # Scrollable console HUD feed
         self.console_feed = ctk.CTkScrollableFrame(
             self,
-            fg_color="#030712",
+            fg_color="#070817",
             corner_radius=14,
             border_width=1,
-            border_color="#0f1b30",
+            border_color="#1E2448",
         )
         self.console_feed.grid(row=1, column=0, sticky="nsew", padx=16, pady=(0, 10))
         self.console_feed.grid_columnconfigure(0, weight=1)
@@ -313,10 +320,10 @@ class CommandConsolePanel(ctk.CTkFrame):
         # Voice Telemetry HUD & Speech Transcript Box (Stage 2B)
         self.telemetry_box = ctk.CTkFrame(
             self,
-            fg_color="#091224",
+            fg_color="#101329",
             corner_radius=12,
             border_width=1,
-            border_color="#182a4a",
+            border_color="#1E2448",
         )
         self.telemetry_box.grid(row=2, column=0, sticky="ew", padx=16, pady=(0, 10))
         self.telemetry_box.grid_columnconfigure(0, weight=1)
@@ -426,13 +433,13 @@ class CommandConsolePanel(ctk.CTkFrame):
 
         self.entry = ctk.CTkEntry(
             bar,
-            placeholder_text="Enter voice command or type here...",
+            placeholder_text="Ask OLIVER anything or enter a command...",
             height=46,
             corner_radius=12,
-            fg_color="#091224",
-            border_color="#1e365d",
-            text_color="#ffffff",
-            placeholder_text_color="#5b78a6",
+            fg_color="#101329",
+            border_color="#2A3264",
+            text_color="#F4F5FF",
+            placeholder_text_color="#9298B8",
             font=("Segoe UI", 12),
         )
         self.entry.grid(row=0, column=0, sticky="ew", padx=(0, 8))
@@ -442,12 +449,12 @@ class CommandConsolePanel(ctk.CTkFrame):
         self.mic_btn = ctk.CTkButton(
             bar,
             text="🎙️ MIC",
-            width=76,
+            width=82,
             height=46,
             corner_radius=12,
-            fg_color="#00d2ff",
-            hover_color="#33ddff",
-            text_color="#030712",
+            fg_color="#19D8FF",
+            hover_color="#5CE3FF",
+            text_color="#070817",
             font=("Segoe UI", 11, "bold"),
             command=self.start_voice_input,
         )
@@ -456,11 +463,11 @@ class CommandConsolePanel(ctk.CTkFrame):
         self.send_btn = ctk.CTkButton(
             bar,
             text="SEND",
-            width=76,
+            width=80,
             height=46,
             corner_radius=12,
-            fg_color="#1477ff",
-            hover_color="#338bff",
+            fg_color="#8B42F5",
+            hover_color="#B44BFF",
             font=("Segoe UI", 11, "bold"),
             command=self.send_message,
         )
@@ -472,10 +479,10 @@ class CommandConsolePanel(ctk.CTkFrame):
             width=70,
             height=46,
             corner_radius=12,
-            fg_color="#111c30",
-            hover_color="#1c2d4c",
+            fg_color="#151A35",
+            hover_color="#1E254B",
             border_width=1,
-            border_color="#243a61",
+            border_color="#2A3264",
             font=("Segoe UI", 11, "bold"),
             command=self.clear_console,
         )
@@ -625,18 +632,69 @@ class CommandConsolePanel(ctk.CTkFrame):
                         )
                     self.event_bridge.post(_init_backend_entry)
 
+                    request_id = str(uuid.uuid4())
+                    t0 = time.perf_counter()
+                    latency_ms_val: Optional[float] = None
+                    model_name = ""
+                    accumulated: list[str] = []
+                    spoken_idx = [0]
+                    last_ui_post = [0.0]
+                    stream_cancel = threading.Event()
+                    self._active_stream_cancel_event = stream_cancel
+
+                    def _flush_streaming_speech(full_text: str, final: bool = False) -> None:
+                        if get_kill_switch().is_active:
+                            return
+                        unspoken = full_text[spoken_idx[0]:]
+                        if final:
+                            tail = unspoken.strip()
+                            if tail:
+                                self.voice_manager.speak(tail, wait=False)
+                                spoken_idx[0] = len(full_text)
+                            return
+                        match = re.search(r"^(.*?[.!?])(?:\s+|$)", unspoken, flags=re.DOTALL)
+                        if match and len(match.group(1).strip()) >= 12:
+                            self.voice_manager.speak(match.group(1).strip(), wait=False)
+                            spoken_idx[0] += match.end()
+
+                    def _on_backend_token(delta: str) -> None:
+                        if get_kill_switch().is_active or stream_cancel.is_set():
+                            return
+                        accumulated.append(delta)
+                        full_text = "".join(accumulated)
+                        now_m = time.perf_counter()
+                        if entry_ref[0] is not None and (now_m - last_ui_post[0]) >= 0.045:
+                            last_ui_post[0] = now_m
+                            self.event_bridge.post(entry_ref[0].update_action_text, full_text)
+                            self.event_bridge.post(self._scroll_to_bottom)
+                        _flush_streaming_speech(full_text, final=False)
+
                     try:
-                        resp = self.backend_client.chat(
-                            command,
-                            conversation_id=self._active_conversation_id,
-                            request_id=request_id,
-                        )
-                        reply_text = resp.get("reply", "")
-                        self._active_conversation_id = resp.get("conversation_id")
-                        status = "VERIFIED"
+                        if hasattr(self.backend_client, "chat_stream"):
+                            resp = self.backend_client.chat_stream(
+                                command,
+                                conversation_id=self._active_conversation_id,
+                                request_id=request_id,
+                                on_token=_on_backend_token,
+                                cancel_event=stream_cancel,
+                            )
+                        else:
+                            resp = self.backend_client.chat(
+                                command,
+                                conversation_id=self._active_conversation_id,
+                                request_id=request_id,
+                            )
+                        reply_text = resp.get("reply", "") or "".join(accumulated)
+                        latency_ms_val = resp.get("latency_ms")
+                        model_name = str(resp.get("model") or "")
+                        returned_conv_id = resp.get("conversation_id")
+                        if returned_conv_id:
+                            self._active_conversation_id = returned_conv_id
+                        status = "CANCELLED" if resp.get("cancelled") else "VERIFIED"
                     except BackendConnectionError:
                         if self.config.backend.auto_fallback_local:
-                            reply_text = self.assistant.ai_service.ask(command)
+                            reply_text = self.assistant.ai_service.ask_stream(command, on_token=_on_backend_token, cancel_event=stream_cancel)
+                            latency_ms_val = round((time.perf_counter() - t0) * 1000.0, 2)
                             status = "FALLBACK_LOCAL"
                         else:
                             reply_text = "Backend server unreachable and local fallback disabled."
@@ -652,24 +710,42 @@ class CommandConsolePanel(ctk.CTkFrame):
                             reply_text = "Backend processing timed out on client. Please wait or retry to reconcile."
                             status = "PENDING"
                     except AuthenticationError as auth_err:
-                        reply_text = f"Authentication error: {auth_err}. Please log in via `/backend login`."
+                        reply_text = f"Authentication error: {auth_err}. Please log in via Account or `/backend login`."
                         status = "AUTH_REQUIRED"
                     except Exception as exc:
                         reply_text = f"Backend error: {exc}"
                         status = "FAILED"
+                    finally:
+                        if self._active_stream_cancel_event is stream_cancel:
+                            self._active_stream_cancel_event = None
 
                     if not get_kill_switch().is_active and reply_text:
-                        self.voice_manager.speak(reply_text, wait=False)
+                        unspoken_tail = reply_text[spoken_idx[0]:].strip() if len(reply_text) >= spoken_idx[0] else reply_text
+                        if unspoken_tail:
+                            self.voice_manager.speak(unspoken_tail, wait=False)
 
                     if entry_ref[0] is not None:
                         self.event_bridge.post(entry_ref[0].update_action_text, reply_text)
                         self.event_bridge.post(entry_ref[0].update_status, status)
                         self.event_bridge.post(self._scroll_to_bottom)
 
+                    if self.on_turn_complete is not None:
+                        self.event_bridge.post(
+                            self.on_turn_complete,
+                            {
+                                "source": "backend" if status == "VERIFIED" else "local",
+                                "status": status,
+                                "latency_ms": latency_ms_val,
+                                "model": model_name,
+                                "conversation_id": self._active_conversation_id,
+                            },
+                        )
+
                     self.event_bridge.post(self._set_state, "READY")
                     return
 
             if is_ai_streamable and hasattr(self.assistant, "ai_service") and hasattr(self.assistant.ai_service, "ask_stream"):
+                t0 = time.perf_counter()
                 entry_ref: list[Optional[CommandConsoleEntry]] = [None]
                 def _init_ai_entry():
                     entry_ref[0] = self._log_console_entry(
@@ -683,25 +759,47 @@ class CommandConsolePanel(ctk.CTkFrame):
 
                 accumulated: list[str] = []
                 spoken_idx = [0]
+                last_ui_post = [0.0]
+                stream_cancel = threading.Event()
+                self._active_stream_cancel_event = stream_cancel
 
                 def on_token(token: str) -> None:
-                    if get_kill_switch().is_active:
+                    if get_kill_switch().is_active or stream_cancel.is_set():
                         return
                     accumulated.append(token)
                     full_text = "".join(accumulated)
-                    if entry_ref[0] is not None:
+                    now_m = time.perf_counter()
+                    if entry_ref[0] is not None and (now_m - last_ui_post[0]) >= 0.045:
+                        last_ui_post[0] = now_m
                         self.event_bridge.post(entry_ref[0].update_action_text, full_text)
                         self.event_bridge.post(self._scroll_to_bottom)
 
-                    # Sentence-level streaming speech for low perceived latency
-                    unspoken = full_text[spoken_idx[0]:].strip()
-                    if re.search(r"[\.!?]\s*$", unspoken) and len(unspoken) > 15:
-                        self.voice_manager.speak(unspoken, wait=False)
-                        spoken_idx[0] = len(full_text)
+                    # Sentence-level streaming speech on first complete sentence boundary
+                    unspoken = full_text[spoken_idx[0]:]
+                    match = re.search(r"^(.*?[.!?])(?:\s+|$)", unspoken, flags=re.DOTALL)
+                    if match and len(match.group(1).strip()) >= 12:
+                        self.voice_manager.speak(match.group(1).strip(), wait=False)
+                        spoken_idx[0] += match.end()
 
-                reply_text = self.assistant.ai_service.ask_stream(command, on_token=on_token)
+                try:
+                    reply_text = self.assistant.ai_service.ask_stream(
+                        command,
+                        on_token=on_token,
+                        cancel_event=stream_cancel,
+                    )
+                finally:
+                    if self._active_stream_cancel_event is stream_cancel:
+                        self._active_stream_cancel_event = None
                 final_text = "".join(accumulated) or reply_text
                 status = "FAILED" if ("offline" in final_text.lower() or "failed" in final_text.lower()) else "VERIFIED"
+                latency_ms_val = round((time.perf_counter() - t0) * 1000.0, 2)
+
+                try:
+                    if isinstance(getattr(self, "session_id", None), int) and final_text:
+                        self.store.save_message(self.session_id, "user", command)
+                        self.store.save_message(self.session_id, "assistant", final_text)
+                except Exception:
+                    pass
 
                 tail = final_text[spoken_idx[0]:].strip()
                 if tail and not get_kill_switch().is_active:
@@ -711,6 +809,18 @@ class CommandConsolePanel(ctk.CTkFrame):
                     self.event_bridge.post(entry_ref[0].update_action_text, final_text)
                     self.event_bridge.post(entry_ref[0].update_status, status)
                     self.event_bridge.post(self._scroll_to_bottom)
+
+                if self.on_turn_complete is not None:
+                    self.event_bridge.post(
+                        self.on_turn_complete,
+                        {
+                            "source": "local",
+                            "status": status,
+                            "latency_ms": latency_ms_val,
+                            "model": getattr(self.assistant.ai_service, "configured_model", ""),
+                            "session_id": getattr(self, "session_id", None),
+                        },
+                    )
 
                 self.event_bridge.post(self._set_state, "READY")
                 return
@@ -1027,6 +1137,16 @@ class CommandConsolePanel(ctk.CTkFrame):
                 self.send_btn.configure(state="disabled")
             except Exception:
                 pass
+        if hasattr(self, "voice_manager") and hasattr(self.voice_manager, "cancel_voice_input"):
+            try:
+                self.voice_manager.cancel_voice_input()
+            except Exception:
+                pass
+        cancel_ev = getattr(self, "_active_stream_cancel_event", None)
+        if cancel_ev is not None:
+            cancel_ev.set()
+        self._voice_listening_in_flight = False
+        self._request_in_flight = False
         self._set_state("KILLED")
         self._log_console_entry(
             "EMERGENCY STOP",
@@ -1111,6 +1231,18 @@ class CommandConsolePanel(ctk.CTkFrame):
                     self.telemetry_status_lbl.configure(text_color=get_status_color("ERROR"))
                 except Exception:
                     pass
+            cb = getattr(self, "on_telemetry_update", None)
+            if cb:
+                try:
+                    cb({
+                        "status": "ERROR",
+                        "transcript": transcript,
+                        "confidence": "N/A",
+                        "latency": "N/A",
+                        "engine": "Vosk",
+                    })
+                except Exception:
+                    pass
             return
 
         if result is not None:
@@ -1135,7 +1267,73 @@ class CommandConsolePanel(ctk.CTkFrame):
             lat_display = format_stt_latency(lat_val)
             self.telemetry_latency_var.set(f"STT Latency: {lat_display}")
 
+        cb = getattr(self, "on_telemetry_update", None)
+        if cb:
+            try:
+                cb({
+                    "status": self.telemetry_status_var.get().replace("Status:", "").strip(),
+                    "transcript": transcript,
+                    "engine": self.telemetry_engine_var.get().replace("STT Engine:", "").strip(),
+                    "confidence": self.telemetry_conf_var.get().replace("Confidence:", "").strip(),
+                    "latency": self.telemetry_latency_var.get().replace("STT Latency:", "").strip(),
+                })
+            except Exception:
+                pass
+
+    def _populate_voice_draft(self, text: str) -> None:
+        """Place recognized transcript into input entry without auto-submitting (auto_send_voice=False)."""
+        self.transcript_var.set(text)
+        try:
+            self.entry.delete(0, tk.END)
+            self.entry.insert(0, text)
+            self.entry.focus_set()
+        except Exception:
+            pass
+        cb = getattr(self, "on_telemetry_update", None)
+        if cb:
+            try:
+                cb({"draft": text, "transcript": text, "status": "READY"})
+            except Exception:
+                pass
+        self._set_state("READY")
+
+    def render_history_messages(
+        self,
+        messages: list[dict[str, Any]],
+        conversation_id: Optional[str] = None,
+        session_id: Optional[int] = None,
+    ) -> None:
+        """Render loaded conversation history bubbles in the feed and bind active target ID."""
+        if conversation_id is not None or session_id is not None:
+            self._active_conversation_id = conversation_id
+            if session_id is not None:
+                self.session_id = session_id
+        for child in self.console_feed.winfo_children():
+            child.destroy()
+
+        from ui.smart_chat import MessageBubble
+
+        if not messages:
+            ctk.CTkLabel(
+                self.console_feed,
+                text="Start a conversation with OLIVER — type below or click MIC.",
+                font=("Segoe UI", 12),
+                text_color="#9298B8",
+            ).pack(pady=36)
+            return
+
+        for msg in messages:
+            role = str(msg.get("role") or "assistant").lower()
+            content = str(msg.get("content") or "")
+            created = str(msg.get("created_at") or "")
+            ts = created[:16].replace("T", " ") if created else ""
+            MessageBubble(self.console_feed, role=role, content=content, timestamp=ts)
+        self._scroll_to_bottom()
+
     def _handle_voice_input(self) -> None:
+        import inspect
+        from security.kill_switch import get_kill_switch
+
         try:
             self.update_voice_telemetry(
                 status="LISTENING",
@@ -1156,13 +1354,32 @@ class CommandConsolePanel(ctk.CTkFrame):
                     )
                     self.event_bridge.post(self._set_state, "PROCESSING")
 
-            text = self.voice_manager.listen_once(status_callback=on_status)
+            def on_partial(partial_text: str) -> None:
+                clean_p = (partial_text or "").strip()
+                if clean_p:
+                    self.update_voice_telemetry(
+                        status="LISTENING",
+                        transcript=f"... {clean_p}",
+                    )
+
+            listen_fn = self.voice_manager.listen_once
+            supports_partial = False
+            try:
+                sig = inspect.signature(listen_fn)
+                supports_partial = "on_partial" in sig.parameters
+            except Exception:
+                supports_partial = False
+
+            if supports_partial:
+                text = listen_fn(status_callback=on_status, on_partial=on_partial)
+            else:
+                text = listen_fn(status_callback=on_status)
+
             last_res = getattr(self.voice_manager, "last_transcription_result", None)
             self.update_voice_telemetry(result=last_res, status="READY")
         except Exception as exc:
-            print("Voice recognition error:", repr(exc))
             self.update_voice_telemetry(
-                error=str(exc),
+                error=type(exc).__name__,
                 transcript="Microphone access error. Please check permissions.",
             )
             self.event_bridge.post(self._set_state, "READY")
@@ -1170,18 +1387,44 @@ class CommandConsolePanel(ctk.CTkFrame):
         finally:
             self._voice_listening_in_flight = False
 
-        if not text:
-            self.update_voice_telemetry(
-                result=getattr(self.voice_manager, "last_transcription_result", None),
-                status="READY",
-                transcript="Speech not understood. Please speak clearly.",
-            )
-            self.voice_manager.speak("I couldn't quite hear or understand that. Could you please repeat?")
+        clean_text = (text or "").strip()
+        last_res = getattr(self.voice_manager, "last_transcription_result", None)
+        res_details = getattr(last_res, "details", None)
+        was_cancelled = isinstance(res_details, dict) and bool(res_details.get("cancelled"))
+        res_engine = getattr(last_res, "engine", "")
+        is_failed = isinstance(res_engine, str) and res_engine in ("error", "mic_busy", "busy", "disabled")
+
+        if not clean_text or was_cancelled or is_failed:
+            if was_cancelled:
+                self.update_voice_telemetry(
+                    result=last_res,
+                    status="READY",
+                    transcript="Voice input cancelled.",
+                )
+            elif not clean_text:
+                self.update_voice_telemetry(
+                    result=last_res,
+                    status="READY",
+                    transcript="Speech not understood. Please speak clearly.",
+                )
+                if not is_failed and not get_kill_switch().is_active:
+                    self.voice_manager.speak("I couldn't quite hear or understand that. Could you please repeat?")
             self.event_bridge.post(self._set_state, "READY")
             return
 
-        self.event_bridge.post(self.transcript_var.set, text)
-        self.event_bridge.post(self._process_command, text)
+        if get_kill_switch().is_active:
+            self.event_bridge.post(self._set_state, "KILLED")
+            return
+
+        vm_settings = getattr(self.voice_manager, "settings", None)
+        auto_send = bool(vm_settings.get("auto_send_voice", True)) if isinstance(vm_settings, dict) else True
+
+        if auto_send:
+            self.event_bridge.post(self.transcript_var.set, clean_text)
+            if not self._request_in_flight:
+                self.event_bridge.post(self._process_command, clean_text)
+        else:
+            self.event_bridge.post(self._populate_voice_draft, clean_text)
 
     def clear_console(self) -> None:
         for child in self.console_feed.winfo_children():
@@ -1197,7 +1440,6 @@ class CommandConsolePanel(ctk.CTkFrame):
                 pass
 
     def _scroll_to_bottom(self) -> None:
-        self.update_idletasks()
         try:
             canvas = getattr(self.console_feed, "_parent_canvas", None)
             if canvas is not None:
