@@ -22,7 +22,7 @@ class VoiceSettingsWindow(ctk.CTkToplevel):
         self.title("OLIVER 2.0 Settings")
         self.geometry("560x640")
         self.minsize(520, 600)
-        self.configure(fg_color="#070b14")
+        self.configure(fg_color="#070817")
 
         self.voice_manager = voice_manager
         self._voice_name_to_id: dict[str, str] = {}
@@ -44,9 +44,9 @@ class VoiceSettingsWindow(ctk.CTkToplevel):
 
         ctk.CTkLabel(
             header,
-            text="OLIVER 2.0 Settings",
-            font=("Segoe UI", 26, "bold"),
-            text_color="#f8fbff",
+            text="OLIVER 3.0 Settings",
+            font=("Segoe UI", 24, "bold"),
+            text_color="#F4F5FF",
             anchor="w",
         ).grid(row=0, column=0, sticky="w")
 
@@ -54,16 +54,16 @@ class VoiceSettingsWindow(ctk.CTkToplevel):
             header,
             text="Voice, wake word, language, and cockpit behavior",
             font=("Segoe UI", 12),
-            text_color="#8ea4c8",
+            text_color="#9298B8",
             anchor="w",
         ).grid(row=1, column=0, sticky="w", pady=(4, 0))
 
         body = ctk.CTkScrollableFrame(
             self,
-            fg_color="#0b101c",
+            fg_color="#101329",
             corner_radius=18,
             border_width=1,
-            border_color="#1d2a40",
+            border_color="#1E2448",
         )
         body.grid(row=1, column=0, sticky="nsew", padx=24, pady=(0, 16))
         body.grid_columnconfigure(1, weight=1)
@@ -150,8 +150,8 @@ class VoiceSettingsWindow(ctk.CTkToplevel):
             height=42,
             width=110,
             corner_radius=12,
-            fg_color="#1477ff",
-            hover_color="#2491ff",
+            fg_color="#8B42F5",
+            hover_color="#B44BFF",
             command=self.save_settings,
         ).grid(row=0, column=2)
 
